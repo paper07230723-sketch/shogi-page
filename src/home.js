@@ -20,39 +20,12 @@ home.innerHTML = `
     <h1>戦型指定型将棋AI</h1>
 
     <p class="home-description">
-      AIとの対局も、棋譜の振り返りも。<br />
-      利用する機能を選択してください。
+      将棋の棋譜の振り返りに。<br />
+      棋譜解析を利用できます。
     </p>
   </header>
 
   <div class="feature-grid" aria-label="機能選択">
-
-    <a
-      class="feature-card feature-card--link"
-      href="./game.html"
-    >
-      <span class="feature-card__topline">
-        PLAY MODE
-      </span>
-
-      <span class="feature-card__icon" aria-hidden="true">
-        将
-      </span>
-
-      <span class="feature-card__title">
-        AI対局
-      </span>
-
-      <span class="feature-card__description">
-        3種類の将棋AIと対局できます。
-        戦型・戦法を指定した対局にも対応しています。
-      </span>
-
-      <span class="feature-card__action">
-        対局を始める
-        <span aria-hidden="true">→</span>
-      </span>
-    </a>
 
     <a
       class="feature-card feature-card--link"

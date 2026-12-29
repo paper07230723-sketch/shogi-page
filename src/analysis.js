@@ -117,11 +117,8 @@ app.innerHTML = `
 
         <nav class="topbar-nav" aria-label="メインナビゲーション">
           <a class="topbar-nav-link" href="./index.html">ホーム</a>
-          <a class="topbar-nav-link" href="./game.html">AI対局</a>
           <a class="topbar-nav-link is-active" href="./analysis.html" aria-current="page">棋譜解析</a>
         </nav>
-
-        <a class="topbar-action" href="./game.html">AI対局へ →</a>
       </div>
     </header>
 
@@ -402,7 +399,6 @@ app.innerHTML = `
         <span class="analysis-footer-brand">戦型指定型将棋AI</span>
         <nav class="analysis-footer-links" aria-label="フッターナビゲーション">
           <a href="./index.html">ホーム</a>
-          <a href="./game.html">AI対局</a>
           <a href="./analysis.html">棋譜解析</a>
         </nav>
       </div>

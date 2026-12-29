@@ -32,5 +32,4 @@ jobs:
       - name: Verify pages
         run: |
           test -f dist/index.html
-          test -f dist/game.html
           test -f dist/analysis.html
