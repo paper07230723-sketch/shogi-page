@@ -92,7 +92,6 @@ const state = {
   boardFlipped: false,
   kifuInputCollapsed: false,
   freePosition: Position.newBySFEN(InitialPositionSFEN.STANDARD),
-  freeHistory: [],
   freeLastMove: null,
   branch: null,
   selection: null,
@@ -367,37 +366,6 @@ app.innerHTML = `
             <div class="analysis-branch-actions">
               <button
                 type="button"
-                id="free-toggle-promote"
-                class="analysis-button analysis-button--compact"
-                disabled
-              >
-                成り切替
-              </button>
-              <button
-                type="button"
-                id="free-to-hand"
-                class="analysis-button analysis-button--compact"
-                disabled
-              >
-                持ち駒へ
-              </button>
-              <button
-                type="button"
-                id="free-toggle-turn"
-                class="analysis-button analysis-button--compact"
-              >
-                手番切替
-              </button>
-              <button
-                type="button"
-                id="free-undo"
-                class="analysis-button analysis-button--compact"
-                disabled
-              >
-                1手戻す
-              </button>
-              <button
-                type="button"
                 id="free-reset"
                 class="analysis-button analysis-button--compact"
                 disabled
@@ -628,10 +596,6 @@ const branchUndoButton = document.querySelector("#branch-undo");
 const branchReturnButton = document.querySelector("#branch-return");
 const freeBar = document.querySelector("#analysis-free-bar");
 const freeMeta = document.querySelector("#analysis-free-meta");
-const freeTogglePromoteButton = document.querySelector("#free-toggle-promote");
-const freeToHandButton = document.querySelector("#free-to-hand");
-const freeToggleTurnButton = document.querySelector("#free-toggle-turn");
-const freeUndoButton = document.querySelector("#free-undo");
 const freeResetButton = document.querySelector("#free-reset");
 const analysisProgress = document.querySelector("#analysis-progress");
 engineSelect.value = getEngineId();
@@ -741,7 +705,7 @@ function getTargetPositionLabel() {
     return `一時分岐 +${state.branch.cursor}手（${state.branch.basePly + state.branch.cursor}手目相当）`;
   }
   if (!state.record) {
-    return state.freeHistory.length === 0 ? "平手（自由盤面）" : "自由盤面";
+    return isFreeInitialHirate() ? "平手（自由盤面）" : "自由盤面";
   }
   return state.record.current.ply === 0
     ? "開始局面"
@@ -778,6 +742,13 @@ function renderPromotionBar() {
   promotionBar.hidden = false;
 }
 
+function isFreeInitialHirate() {
+  return (
+    state.freePosition.sfen === InitialPositionSFEN.STANDARD &&
+    state.freeLastMove === null
+  );
+}
+
 function renderFreeBar() {
   if (!isFreeMode()) {
     freeBar.hidden = true;
@@ -785,27 +756,8 @@ function renderFreeBar() {
   }
 
   const locked = state.analysisRunning || state.studyRunning;
-  const selBoard = state.selection?.kind === "board" ? state.selection : null;
-  const canTogglePromote =
-    Boolean(selBoard) &&
-    (isPromotable(selBoard.pieceType) ||
-      PROMOTED_PIECE_TYPES.has(selBoard.pieceType));
-  const canSendToHand =
-    Boolean(selBoard) && selBoard.pieceType !== PieceType.KING;
-  const isInitialHirate =
-    state.freePosition.sfen === InitialPositionSFEN.STANDARD &&
-    state.freeLastMove === null;
-
-  freeMeta.textContent =
-    state.freeHistory.length > 0
-      ? `自由操作中（合法手の制限なし） · 操作 ${state.freeHistory.length}回`
-      : "自由操作中（合法手の制限なし）";
-
-  freeTogglePromoteButton.disabled = locked || !canTogglePromote;
-  freeToHandButton.disabled = locked || !canSendToHand;
-  freeToggleTurnButton.disabled = locked;
-  freeUndoButton.disabled = locked || state.freeHistory.length === 0;
-  freeResetButton.disabled = locked || (isInitialHirate && state.freeHistory.length === 0);
+  freeMeta.textContent = "自由操作中（合法手の制限なし）";
+  freeResetButton.disabled = locked || isFreeInitialHirate();
   freeBar.hidden = false;
 }
 
@@ -850,18 +802,6 @@ function updateControlStates() {
   renderBranchBar();
 }
 
-const MAX_FREE_HISTORY = 200;
-
-function pushFreeHistory() {
-  state.freeHistory.push({
-    sfen: state.freePosition.sfen,
-    lastMove: state.freeLastMove ? { ...state.freeLastMove } : null,
-  });
-  if (state.freeHistory.length > MAX_FREE_HISTORY) {
-    state.freeHistory.shift();
-  }
-}
-
 function freeMoveBoardPiece(fromFile, fromRank, toFile, toRank) {
   const pos = state.freePosition;
   const from = new Square(fromFile, fromRank);
@@ -871,8 +811,6 @@ function freeMoveBoardPiece(fromFile, fromRank, toFile, toRank) {
 
   const target = pos.board.at(to);
   if (target && target.color === moving.color) return;
-
-  pushFreeHistory();
 
   let actionLabel = "移動";
   if (target) {
@@ -909,8 +847,6 @@ function freeDropHandPiece(pieceType, color, toFile, toRank) {
   if (pos.board.at(to)) return;
   if (pos.hand(color).count(pieceType) <= 0) return;
 
-  pushFreeHistory();
-
   pos.hand(color).reduce(pieceType, 1);
   pos.board.set(to, new Piece(color, pieceType));
 
@@ -923,46 +859,6 @@ function freeDropHandPiece(pieceType, color, toFile, toRank) {
   };
 
   clearSelection();
-  renderPosition();
-}
-
-function freeTogglePromoteSelected() {
-  if (!isFreeMode() || !isBoardInteractive()) return;
-  const sel = state.selection;
-  if (sel?.kind !== "board") return;
-  if (
-    !isPromotable(sel.pieceType) &&
-    !PROMOTED_PIECE_TYPES.has(sel.pieceType)
-  ) {
-    return;
-  }
-
-  const sq = new Square(sel.file, sel.rank);
-  const current = state.freePosition.board.at(sq);
-  if (!current) return;
-
-  const toggled = PROMOTED_PIECE_TYPES.has(current.type)
-    ? current.unpromoted()
-    : current.promoted();
-  if (toggled.type === current.type) return;
-
-  pushFreeHistory();
-  state.freePosition.board.set(sq, toggled);
-  const updated = state.freePosition.board.at(sq);
-  if (updated) {
-    state.selection = {
-      ...sel,
-      pieceType: updated.type,
-      cycleOrigin: undefined,
-    };
-    const sideMark = updated.color === Color.BLACK ? "▲" : "△";
-    state.freeLastMove = {
-      from: null,
-      to: { file: sel.file, rank: sel.rank },
-      isDrop: false,
-      label: `${sideMark}${sel.file}${sel.rank}${pieceTypeToStringForBoard(updated.type)}（成り切替）`,
-    };
-  }
   renderPosition();
 }
 
@@ -1009,7 +905,6 @@ function freeCycleSelectedPiece() {
     return;
   }
 
-  pushFreeHistory();
   state.freePosition.board.set(sq, nextPiece);
 
   let actionLabel = "切替";
@@ -1068,7 +963,6 @@ function freeSendSelectedToHand(targetColor = null) {
       ? targetColor
       : current.color;
 
-  pushFreeHistory();
   state.freePosition.board.remove(sq);
   const baseType = unpromotedPieceType(current.type);
   state.freePosition.hand(destColor).add(baseType, 1);
@@ -1086,35 +980,11 @@ function freeSendSelectedToHand(targetColor = null) {
   renderPosition();
 }
 
-function freeToggleTurn() {
-  if (!isFreeMode() || !isBoardInteractive()) return;
-  pushFreeHistory();
-  state.freePosition.setColor(
-    state.freePosition.color === Color.BLACK ? Color.WHITE : Color.BLACK
-  );
-  clearSelection();
-  renderPosition();
-}
-
-function freeUndo() {
-  if (!isFreeMode() || !isBoardInteractive() || state.freeHistory.length === 0) {
-    return;
-  }
-  const previous = state.freeHistory.pop();
-  const restored = Position.newBySFEN(previous.sfen);
-  if (!restored) return;
-  state.freePosition = restored;
-  state.freeLastMove = previous.lastMove;
-  clearSelection();
-  renderPosition();
-}
-
 function freeResetToHirate() {
   if (!isFreeMode() || !isBoardInteractive()) return;
   const fresh = Position.newBySFEN(InitialPositionSFEN.STANDARD);
   if (!fresh) return;
   state.freePosition = fresh;
-  state.freeHistory = [];
   state.freeLastMove = null;
   clearSelection();
   renderPosition();
@@ -1351,7 +1221,6 @@ function applyStudyPvAsBranch(stepCount) {
       };
     }
 
-    pushFreeHistory();
     state.freePosition = rebuilt.position.clone();
     state.freeLastMove = lastMove;
     renderPosition();
@@ -2265,10 +2134,6 @@ promoteCancelButton.addEventListener("click", () => {
 
 branchUndoButton.addEventListener("click", undoBranchMove);
 branchReturnButton.addEventListener("click", () => exitBranchToMain());
-freeTogglePromoteButton.addEventListener("click", freeTogglePromoteSelected);
-freeToHandButton.addEventListener("click", () => freeSendSelectedToHand());
-freeToggleTurnButton.addEventListener("click", freeToggleTurn);
-freeUndoButton.addEventListener("click", freeUndo);
 freeResetButton.addEventListener("click", freeResetToHirate);
 
 for (const container of [handTopContainer, handBottomContainer]) {
@@ -2409,7 +2274,6 @@ clearButton.addEventListener("click", () => {
   state.analysisCancelled = false;
   state.branch = null;
   state.freePosition = Position.newBySFEN(InitialPositionSFEN.STANDARD);
-  state.freeHistory = [];
   state.freeLastMove = null;
   state.studyResult = null;
   clearSelection();
