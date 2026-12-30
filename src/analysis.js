@@ -128,7 +128,7 @@ app.innerHTML = `
       <div class="site-topbar-inner">
         <a class="topbar-brand" href="./index.html">
           <span class="topbar-brand-mark" aria-hidden="true">将</span>
-          <span class="topbar-brand-title">戦型指定型将棋AI</span>
+          <span class="topbar-brand-title">KifuScope</span>
         </a>
 
         <nav class="topbar-nav" aria-label="メインナビゲーション">
@@ -143,7 +143,7 @@ app.innerHTML = `
         <div class="analysis-header-text">
           <h1>棋譜解析</h1>
           <p class="analysis-description">
-            KIF形式の棋譜を読み込み、五角形盤面での局面確認とAIエンジンによる形勢・悪手解析を行えます。
+            KIF形式の棋譜読み込みや、平手からの自由操作・AIエンジンによる形勢解析と最大10手先検討を行えます。
           </p>
         </div>
       </header>
@@ -542,7 +542,7 @@ app.innerHTML = `
 
     <footer class="analysis-footer">
       <div class="analysis-footer-inner">
-        <span class="analysis-footer-brand">戦型指定型将棋AI</span>
+        <span class="analysis-footer-brand">KifuScope</span>
         <nav class="analysis-footer-links" aria-label="フッターナビゲーション">
           <a href="./index.html">ホーム</a>
           <a href="./analysis.html">棋譜解析</a>
