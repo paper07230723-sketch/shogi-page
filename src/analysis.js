@@ -20,6 +20,7 @@ import {
   PieceType,
   Square,
   importKIF,
+  isPromotable,
   pieceTypeToStringForBoard,
   getBlackPlayerName,
   getWhitePlayerName,
@@ -38,6 +39,7 @@ const ANALYSIS_RELOAD_STATE_KEY =
   "browser-strategy-shogi-ai-reload-state-v1";
 
 const VALID_ANALYSIS_TIMES = ["1", "3", "5"];
+const MAX_STUDY_PV_PLIES = 10;
 
 const HAND_PIECES = [
   PieceType.ROOK,
@@ -85,11 +87,19 @@ const state = {
   showChartMarkers: false,
   boardFlipped: false,
   kifuInputCollapsed: false,
+  branch: null,
+  selection: null,
+  legalTargets: [],
+  pendingPromotion: null,
+  studyRunning: false,
+  studyCancelled: false,
+  studyResult: null,
 };
 
 const enginePool = [];
 let activeScheduler = null;
 let activeAnalysisSession = null;
+let activeStudySession = null;
 let evaluationChart = null;
 
 const element = (tag, className, text) => {
@@ -251,6 +261,40 @@ app.innerHTML = `
             <div class="board-legend">
               <span class="legend-item"><span class="legend-swatch legend-swatch--to" aria-hidden="true"></span>1手前の移動先</span>
               <span class="legend-item"><span class="legend-swatch legend-swatch--from" aria-hidden="true"></span>移動前のマス</span>
+              <span class="legend-item"><span class="legend-swatch legend-swatch--legal" aria-hidden="true"></span>移動可能なマス</span>
+            </div>
+          </div>
+
+          <div
+            id="analysis-promotion-bar"
+            class="analysis-promotion-bar"
+            role="region"
+            aria-label="成りの確認"
+            hidden
+          >
+            <span id="analysis-promotion-text" class="analysis-promotion-text"></span>
+            <div class="analysis-promotion-actions">
+              <button
+                type="button"
+                id="promote-confirm"
+                class="analysis-button analysis-button--primary"
+              >
+                成る
+              </button>
+              <button
+                type="button"
+                id="promote-decline"
+                class="analysis-button"
+              >
+                成らない
+              </button>
+              <button
+                type="button"
+                id="promote-cancel"
+                class="analysis-button"
+              >
+                キャンセル
+              </button>
             </div>
           </div>
 
@@ -298,6 +342,35 @@ app.innerHTML = `
             aria-live="polite"
           >
             開始局面
+          </div>
+
+          <div
+            id="analysis-branch-bar"
+            class="analysis-branch-bar"
+            role="region"
+            aria-label="一時分岐の操作"
+            hidden
+          >
+            <span
+              id="analysis-branch-meta"
+              class="analysis-branch-meta tabular-nums"
+            ></span>
+            <div class="analysis-branch-actions">
+              <button
+                type="button"
+                id="branch-undo"
+                class="analysis-button analysis-button--compact"
+              >
+                1手戻す
+              </button>
+              <button
+                type="button"
+                id="branch-return"
+                class="analysis-button analysis-button--compact"
+              >
+                元の棋譜に戻る
+              </button>
+            </div>
           </div>
         </section>
 
@@ -357,6 +430,49 @@ app.innerHTML = `
             >
               棋譜を読み込むと解析を開始できます。
             </div>
+          </section>
+
+          <section class="analysis-card analysis-study-card" aria-labelledby="study-heading">
+            <h2 id="study-heading">指定局面の検討（最大10手先）</h2>
+
+            <p class="analysis-engine-description">
+              上記の使用エンジン・解析時間で現在局面を探索し、最善手順を最大10手先まで表示します。
+            </p>
+
+            <div class="analysis-engine-actions">
+              <button
+                type="button"
+                id="study-current-position"
+                class="analysis-button analysis-button--primary"
+                disabled
+              >
+                この局面を検討
+              </button>
+
+              <button
+                type="button"
+                id="stop-study"
+                class="analysis-button"
+                disabled
+              >
+                検討停止
+              </button>
+            </div>
+
+            <div
+              id="analysis-study-status"
+              class="analysis-notice"
+              role="status"
+              aria-live="polite"
+            >
+              棋譜を読み込み、検討したい局面を表示して実行してください。
+            </div>
+
+            <div
+              id="analysis-study-result"
+              class="analysis-study-result"
+              hidden
+            ></div>
           </section>
 
           <section class="analysis-card analysis-move-card">
@@ -435,6 +551,19 @@ const thinkTimeSelect = document.querySelector("#analysis-think-time");
 const startAnalysisButton = document.querySelector("#start-analysis");
 const stopAnalysisButton = document.querySelector("#stop-analysis");
 const engineStatus = document.querySelector("#analysis-engine-status");
+const studyButton = document.querySelector("#study-current-position");
+const stopStudyButton = document.querySelector("#stop-study");
+const studyStatus = document.querySelector("#analysis-study-status");
+const studyResultContainer = document.querySelector("#analysis-study-result");
+const promotionBar = document.querySelector("#analysis-promotion-bar");
+const promotionText = document.querySelector("#analysis-promotion-text");
+const promoteConfirmButton = document.querySelector("#promote-confirm");
+const promoteDeclineButton = document.querySelector("#promote-decline");
+const promoteCancelButton = document.querySelector("#promote-cancel");
+const branchBar = document.querySelector("#analysis-branch-bar");
+const branchMeta = document.querySelector("#analysis-branch-meta");
+const branchUndoButton = document.querySelector("#branch-undo");
+const branchReturnButton = document.querySelector("#branch-return");
 const analysisProgress = document.querySelector("#analysis-progress");
 engineSelect.value = getEngineId();
 
@@ -515,21 +644,520 @@ function showNotice(message, type = "") {
   notice.textContent = message;
 }
 
-function updateNavigation() {
-  const record = state.record;
+function getActivePosition() {
+  if (state.branch) {
+    return state.branch.record.position;
+  }
+  return state.record?.position ?? null;
+}
 
-  const available = !!record;
-  const currentPly = available ? record.current.ply : 0;
-  const totalPly = available ? record.length : 0;
+function isBoardInteractive() {
+  return Boolean(
+    state.record && !state.analysisRunning && !state.studyRunning
+  );
+}
+
+function getTargetPositionLabel() {
+  if (state.branch) {
+    if (state.branch.cursor === 0) {
+      return state.branch.basePly === 0
+        ? "元の棋譜 開始局面"
+        : `元の棋譜 ${state.branch.basePly}手目`;
+    }
+    return `一時分岐 +${state.branch.cursor}手（${state.branch.basePly + state.branch.cursor}手目相当）`;
+  }
+  if (!state.record) return "";
+  return state.record.current.ply === 0
+    ? "開始局面"
+    : `${state.record.current.ply}手目`;
+}
+
+function clearSelection({ rerender = false } = {}) {
+  const hadState =
+    Boolean(state.selection) ||
+    state.legalTargets.length > 0 ||
+    Boolean(state.pendingPromotion);
+
+  state.selection = null;
+  state.legalTargets = [];
+  state.pendingPromotion = null;
+  renderPromotionBar();
+
+  if (rerender && hadState && state.record) {
+    renderBoard();
+  }
+}
+
+function renderPromotionBar() {
+  const pending = state.pendingPromotion;
+  if (!pending) {
+    promotionBar.hidden = true;
+    promotionText.textContent = "";
+    return;
+  }
+
+  const pieceName = pieceTypeToStringForBoard(pending.pieceType);
+  promotionText.textContent = `${pending.to.file}${pending.to.rank}${pieceName}を成りますか？`;
+  promotionBar.hidden = false;
+}
+
+function renderBranchBar() {
+  const branch = state.branch;
+  if (!branch) {
+    branchBar.hidden = true;
+    branchMeta.textContent = "";
+    return;
+  }
+
+  const baseLabel =
+    branch.basePly === 0 ? "開始局面" : `${branch.basePly}手目`;
+  const sourceText = branch.sourceLabel ? `${branch.sourceLabel}` : "一時分岐";
+  branchMeta.textContent =
+    `${sourceText} · 元の棋譜 ${baseLabel}から +${branch.moves.length}手 · 現在 ${branch.basePly + branch.cursor}手目相当`;
+
+  const locked = state.analysisRunning || state.studyRunning;
+  branchUndoButton.disabled = locked || branch.moves.length === 0;
+  branchReturnButton.disabled = locked;
+  branchBar.hidden = false;
+}
+
+function updateControlStates() {
+  const hasRecord = Boolean(state.record);
+  const busy = state.analysisRunning || state.studyRunning;
+
+  startAnalysisButton.disabled =
+    !hasRecord || busy || Boolean(state.branch);
+  stopAnalysisButton.disabled = !state.analysisRunning;
+
+  studyButton.disabled = !hasRecord || busy;
+  stopStudyButton.disabled = !state.studyRunning;
+
+  loadButton.disabled = busy;
+  sampleButton.disabled = busy;
+  clearButton.disabled = busy;
+  thinkTimeSelect.disabled = busy;
+  engineSelect.disabled = busy;
+
+  renderBranchBar();
+}
+
+function computeLegalTargets(position, selection) {
+  if (!position || !selection) return [];
+
+  const targets = [];
+
+  for (let file = 1; file <= 9; file++) {
+    for (let rank = 1; rank <= 9; rank++) {
+      const to = new Square(file, rank);
+      const occupant = position.board.at(to);
+
+      if (selection.kind === "board") {
+        if (selection.file === file && selection.rank === rank) continue;
+        if (occupant && occupant.color === selection.color) continue;
+
+        const from = new Square(selection.file, selection.rank);
+        const baseMove = position.createMove(from, to);
+        if (!baseMove) continue;
+
+        const plainValid = position.isValidMove(baseMove);
+        let promoValid = false;
+        if (isPromotable(selection.pieceType)) {
+          const promoMove = baseMove.withPromote();
+          promoValid = promoMove ? position.isValidMove(promoMove) : false;
+        }
+
+        if (plainValid || promoValid) {
+          targets.push({
+            file,
+            rank,
+            plainValid,
+            promoValid,
+            isCapture: Boolean(occupant),
+          });
+        }
+      } else if (selection.kind === "hand") {
+        if (occupant) continue;
+
+        const dropMove = position.createMove(selection.pieceType, to);
+        if (!dropMove) continue;
+
+        const isValid = position.isValidMove(dropMove);
+        const isPdm =
+          selection.pieceType === PieceType.PAWN &&
+          position.isPawnDropMate(dropMove);
+
+        if (isValid && !isPdm) {
+          targets.push({
+            file,
+            rank,
+            plainValid: true,
+            promoValid: false,
+            isCapture: false,
+          });
+        }
+      }
+    }
+  }
+
+  return targets;
+}
+
+function ensureBranchFromCurrent({ sourceLabel = "一時分岐" } = {}) {
+  if (!state.record) return null;
+
+  if (state.branch) {
+    // 途中まで戻した状態で別手を指したら、カーソル以降を切り詰めて上書き
+    if (state.branch.cursor < state.branch.moves.length) {
+      const keptMoves = state.branch.moves.slice(0, state.branch.cursor);
+      const rebuilt = Record.newByUSI(`sfen ${state.branch.baseSfen}`);
+      if (rebuilt instanceof Error) return null;
+
+      for (const item of keptMoves) {
+        const mv = rebuilt.position.createMoveByUSI(item.usi);
+        if (!mv || !rebuilt.append(mv)) break;
+      }
+
+      state.branch.record = rebuilt;
+      state.branch.moves = keptMoves;
+      state.branch.cursor = keptMoves.length;
+    }
+    state.branch.sourceLabel = sourceLabel;
+    return state.branch;
+  }
+
+  const basePly = state.record.current.ply;
+  const baseSfen = state.record.position.sfen;
+  const baseRecord = Record.newByUSI(`sfen ${baseSfen}`);
+  if (baseRecord instanceof Error) return null;
+
+  state.branch = {
+    basePly,
+    baseSfen,
+    baseDisplayText:
+      basePly === 0 ? "開始局面" : state.record.current.displayText,
+    sourceLabel,
+    record: baseRecord,
+    moves: [],
+    cursor: 0,
+  };
+  return state.branch;
+}
+
+function commitMove(move, { sourceLabel = "一時分岐" } = {}) {
+  if (!state.record || !move || !isBoardInteractive()) return;
+
+  const branch = ensureBranchFromCurrent({ sourceLabel });
+  if (!branch) return;
+
+  const appended = branch.record.append(move);
+  if (!appended) {
+    showNotice("その指し手は実行できませんでした。", "error");
+    clearSelection({ rerender: true });
+    return;
+  }
+
+  const nextIndex = branch.moves.length + 1;
+  const from =
+    move.from instanceof Square
+      ? { file: move.from.file, rank: move.from.rank }
+      : null;
+  const to = { file: move.to.file, rank: move.to.rank };
+
+  branch.moves.push({
+    index: nextIndex,
+    ply: branch.basePly + nextIndex,
+    sfen: branch.record.position.sfen,
+    usi: move.usi,
+    displayText: branch.record.current.displayText,
+    from,
+    to,
+    isDrop: from === null,
+  });
+  branch.cursor = branch.moves.length;
+
+  clearSelection();
+  renderPosition();
+}
+
+function resolvePendingPromotion(shouldPromote) {
+  const pending = state.pendingPromotion;
+  if (!pending) return;
+
+  const move = shouldPromote ? pending.promotedMove : pending.baseMove;
+  clearSelection();
+  if (move) {
+    commitMove(move, { sourceLabel: "一時分岐" });
+  } else {
+    renderBoard();
+  }
+}
+
+function undoBranchMove() {
+  if (!state.branch || !isBoardInteractive()) return;
+  clearSelection();
+
+  if (state.branch.moves.length === 0) {
+    exitBranchToMain();
+    return;
+  }
+
+  const nextMoves = state.branch.moves.slice(0, -1);
+  if (nextMoves.length === 0) {
+    exitBranchToMain();
+    return;
+  }
+
+  const rebuilt = Record.newByUSI(`sfen ${state.branch.baseSfen}`);
+  if (rebuilt instanceof Error) {
+    exitBranchToMain();
+    return;
+  }
+
+  for (const item of nextMoves) {
+    const mv = rebuilt.position.createMoveByUSI(item.usi);
+    if (!mv || !rebuilt.append(mv)) break;
+  }
+
+  state.branch.record = rebuilt;
+  state.branch.moves = nextMoves;
+  state.branch.cursor = nextMoves.length;
+  renderPosition();
+}
+
+function exitBranchToMain({ targetPly = null } = {}) {
+  if (!state.record) return;
+  clearSelection();
+
+  const restorePly =
+    targetPly !== null
+      ? targetPly
+      : state.branch
+        ? state.branch.basePly
+        : state.record.current.ply;
+
+  state.branch = null;
+  state.record.goto(restorePly);
+  renderPosition();
+}
+
+function applyStudyPvAsBranch(stepCount) {
+  const study = state.studyResult;
+  if (!study || !state.record || !isBoardInteractive()) return;
+
+  const count = Math.max(1, Math.min(stepCount, study.pvMoves.length));
+  if (count === 0) return;
+
+  clearSelection();
+
+  // 元の棋譜上の基準位置（basePly）から、必要なら分岐の接頭辞＋読み筋を連結する
+  const basePly = study.targetBasePly;
+  state.record.goto(basePly);
+  const baseSfen = state.record.position.sfen;
+  const baseDisplayText =
+    basePly === 0 ? "開始局面" : state.record.current.displayText;
+
+  const rebuilt = Record.newByUSI(`sfen ${baseSfen}`);
+  if (rebuilt instanceof Error) {
+    showNotice("読み筋の分岐展開に失敗しました。", "error");
+    return;
+  }
+
+  const combined = [];
+
+  for (const prefixMove of study.prefixMoves || []) {
+    const mv = rebuilt.position.createMoveByUSI(prefixMove.usi);
+    if (!mv || !rebuilt.append(mv)) break;
+    const from =
+      mv.from instanceof Square
+        ? { file: mv.from.file, rank: mv.from.rank }
+        : null;
+    combined.push({
+      index: combined.length + 1,
+      ply: basePly + combined.length + 1,
+      sfen: rebuilt.position.sfen,
+      usi: mv.usi,
+      displayText: rebuilt.current.displayText,
+      from,
+      to: { file: mv.to.file, rank: mv.to.rank },
+      isDrop: from === null,
+    });
+  }
+
+  for (const pvMove of study.pvMoves.slice(0, count)) {
+    const mv = rebuilt.position.createMoveByUSI(pvMove.usi);
+    if (!mv || !rebuilt.append(mv)) break;
+    const from =
+      mv.from instanceof Square
+        ? { file: mv.from.file, rank: mv.from.rank }
+        : null;
+    combined.push({
+      index: combined.length + 1,
+      ply: basePly + combined.length + 1,
+      sfen: rebuilt.position.sfen,
+      usi: mv.usi,
+      displayText: rebuilt.current.displayText,
+      from,
+      to: { file: mv.to.file, rank: mv.to.rank },
+      isDrop: from === null,
+    });
+  }
+
+  if (combined.length === 0) return;
+
+  state.branch = {
+    basePly,
+    baseSfen,
+    baseDisplayText,
+    sourceLabel: "AI読み筋",
+    record: rebuilt,
+    moves: combined,
+    cursor: combined.length,
+  };
+
+  renderPosition();
+  renderStudyResult();
+}
+
+function handleHandPieceClick(pieceType, color) {
+  if (!isBoardInteractive()) return;
+
+  const position = getActivePosition();
+  if (!position || color !== position.color) return;
+
+  if (state.pendingPromotion) {
+    state.pendingPromotion = null;
+    renderPromotionBar();
+  }
+
+  if (
+    state.selection?.kind === "hand" &&
+    state.selection.pieceType === pieceType &&
+    state.selection.color === color
+  ) {
+    clearSelection({ rerender: true });
+    return;
+  }
+
+  const nextSelection = { kind: "hand", pieceType, color };
+  state.selection = nextSelection;
+  state.legalTargets = computeLegalTargets(position, nextSelection);
+  renderBoard();
+}
+
+function handleSquareClick(file, rank) {
+  if (!isBoardInteractive()) return;
+
+  const position = getActivePosition();
+  if (!position) return;
+
+  if (state.pendingPromotion) {
+    state.pendingPromotion = null;
+    renderPromotionBar();
+  }
+
+  const clickedPiece = position.board.at(new Square(file, rank));
+
+  if (state.selection) {
+    // 同じマスをクリックした場合は選択解除
+    if (
+      state.selection.kind === "board" &&
+      state.selection.file === file &&
+      state.selection.rank === rank
+    ) {
+      clearSelection({ rerender: true });
+      return;
+    }
+
+    const target = state.legalTargets.find(
+      (item) => item.file === file && item.rank === rank
+    );
+
+    if (target) {
+      if (state.selection.kind === "hand") {
+        const dropMove = position.createMove(
+          state.selection.pieceType,
+          new Square(file, rank)
+        );
+        if (dropMove && position.isValidMove(dropMove)) {
+          commitMove(dropMove, { sourceLabel: "一時分岐" });
+        } else {
+          clearSelection({ rerender: true });
+        }
+        return;
+      }
+
+      const from = new Square(state.selection.file, state.selection.rank);
+      const to = new Square(file, rank);
+      const baseMove = position.createMove(from, to);
+      if (!baseMove) {
+        clearSelection({ rerender: true });
+        return;
+      }
+
+      const promotedMove = isPromotable(state.selection.pieceType)
+        ? baseMove.withPromote()
+        : null;
+
+      if (target.plainValid && target.promoValid && promotedMove) {
+        state.pendingPromotion = {
+          from: { file: state.selection.file, rank: state.selection.rank },
+          to: { file, rank },
+          pieceType: state.selection.pieceType,
+          baseMove,
+          promotedMove,
+        };
+        renderPromotionBar();
+        return;
+      }
+
+      if (!target.plainValid && target.promoValid && promotedMove) {
+        commitMove(promotedMove, { sourceLabel: "一時分岐" });
+        return;
+      }
+
+      if (target.plainValid) {
+        commitMove(baseMove, { sourceLabel: "一時分岐" });
+        return;
+      }
+    }
+  }
+
+  // 手番側の自分の駒をクリックした場合は選択・切替
+  if (clickedPiece && clickedPiece.color === position.color) {
+    const nextSelection = {
+      kind: "board",
+      file,
+      rank,
+      pieceType: clickedPiece.type,
+      color: clickedPiece.color,
+    };
+    state.selection = nextSelection;
+    state.legalTargets = computeLegalTargets(position, nextSelection);
+    renderBoard();
+    return;
+  }
+
+  clearSelection({ rerender: true });
+}
+
+function updateNavigation() {
+  const available = Boolean(state.record);
+  const currentPly = state.branch
+    ? state.branch.cursor
+    : available
+      ? state.record.current.ply
+      : 0;
+  const totalPly = state.branch
+    ? state.branch.moves.length
+    : available
+      ? state.record.length
+      : 0;
 
   firstButton.disabled = !available || currentPly === 0;
   backButton.disabled = !available || currentPly === 0;
 
-  forwardButton.disabled =
-    !available || currentPly >= totalPly;
-
-  lastButton.disabled =
-    !available || currentPly >= totalPly;
+  forwardButton.disabled = !available || currentPly >= totalPly;
+  lastButton.disabled = !available || currentPly >= totalPly;
 }
 
 function renderBoardCoordinates() {
@@ -553,8 +1181,10 @@ function renderBoardCoordinates() {
 }
 
 function renderHand(color, targetContainer, label, { isOpponent }) {
+  const activePosition = getActivePosition();
   const isTurn =
-    Boolean(state.record) && state.record.position.color === color;
+    Boolean(activePosition) && activePosition.color === color;
+  const canInteract = isTurn && isBoardInteractive();
 
   targetContainer.className = `hand-area ${
     isOpponent ? "hand-area--opponent" : "hand-area--player"
@@ -575,7 +1205,7 @@ function renderHand(color, targetContainer, label, { isOpponent }) {
 
   const piecesContainer = element("div", "hand-pieces");
 
-  if (!state.record) {
+  if (!activePosition) {
     piecesContainer.appendChild(
       element("span", "analysis-hand-empty", "なし")
     );
@@ -584,7 +1214,7 @@ function renderHand(color, targetContainer, label, { isOpponent }) {
     return;
   }
 
-  const hand = state.record.position.hand(color);
+  const hand = activePosition.hand(color);
   let hasPieces = false;
 
   for (const type of HAND_PIECES) {
@@ -594,7 +1224,26 @@ function renderHand(color, targetContainer, label, { isOpponent }) {
 
     hasPieces = true;
 
-    const item = element("span", "hand-piece-badge");
+    const isSelected =
+      state.selection?.kind === "hand" &&
+      state.selection.pieceType === type &&
+      state.selection.color === color;
+
+    const item = element(
+      canInteract ? "button" : "span",
+      `hand-piece-badge${canInteract ? " is-interactive" : ""}${isSelected ? " is-selected" : ""}`
+    );
+
+    if (canInteract) {
+      item.type = "button";
+      item.setAttribute("aria-pressed", String(isSelected));
+      item.setAttribute(
+        "aria-label",
+        `${label}の持ち駒 ${pieceTypeToStringForBoard(type)}${count > 1 ? ` ${count}枚` : ""}を選択`
+      );
+      item.addEventListener("click", () => handleHandPieceClick(type, color));
+    }
+
     const koma = element(
       "span",
       "hand-piece-koma",
@@ -622,6 +1271,16 @@ function renderHand(color, targetContainer, label, { isOpponent }) {
 }
 
 function getCurrentMoveHighlights() {
+  if (state.branch && state.branch.cursor > 0) {
+    const branchMove = state.branch.moves[state.branch.cursor - 1];
+    if (!branchMove) return null;
+    return {
+      to: branchMove.to,
+      from: branchMove.from,
+      isDrop: branchMove.isDrop,
+    };
+  }
+
   if (!state.record || state.record.current.ply === 0) {
     return null;
   }
@@ -684,7 +1343,8 @@ function renderEmptyBoardGrid() {
 }
 
 function renderBoard() {
-  if (!state.record) {
+  const position = getActivePosition();
+  if (!position) {
     renderEmptyBoardGrid();
     return;
   }
@@ -693,8 +1353,11 @@ function renderBoard() {
   board.classList.toggle("flipped", state.boardFlipped);
   boardEmptyOverlay.hidden = true;
 
-  const position = state.record.position;
+  const canInteract = isBoardInteractive();
   const highlights = getCurrentMoveHighlights();
+  const legalTargetMap = new Map(
+    state.legalTargets.map((item) => [`${item.file},${item.rank}`, item])
+  );
   const fragment = document.createDocumentFragment();
 
   for (let row = 0; row < 9; row++) {
@@ -702,7 +1365,10 @@ function renderBoard() {
       const file = 9 - col;
       const rank = row + 1;
       const piece = position.board.at(new Square(file, rank));
-      const square = element("div", "analysis-square");
+      const square = element(canInteract ? "button" : "div", "analysis-square");
+      if (canInteract) {
+        square.type = "button";
+      }
 
       const isLastTo =
         Boolean(highlights) &&
@@ -714,6 +1380,15 @@ function renderBoard() {
         highlights.from.file === file &&
         highlights.from.rank === rank;
 
+      const isSelected =
+        state.selection?.kind === "board" &&
+        state.selection.file === file &&
+        state.selection.rank === rank;
+
+      const legalTarget = legalTargetMap.get(`${file},${rank}`) || null;
+      const isOwnPiece =
+        canInteract && Boolean(piece) && piece.color === position.color;
+
       if (isLastTo) {
         square.classList.add("last-move-to");
         if (highlights.isDrop) {
@@ -722,6 +1397,17 @@ function renderBoard() {
       }
       if (isLastFrom) {
         square.classList.add("last-move-from");
+      }
+      if (isSelected) {
+        square.classList.add("is-selected");
+      }
+      if (legalTarget) {
+        square.classList.add(
+          legalTarget.isCapture ? "is-legal-capture" : "is-legal-target"
+        );
+      }
+      if (isOwnPiece || legalTarget) {
+        square.classList.add("is-selectable");
       }
 
       square.setAttribute("role", "gridcell");
@@ -734,12 +1420,20 @@ function renderBoard() {
       } else {
         labelParts.push("空き");
       }
-      if (isLastTo) {
+      if (isSelected) {
+        labelParts.push("選択中");
+      } else if (legalTarget) {
+        labelParts.push(legalTarget.isCapture ? "駒を取れる移動先" : "移動可能");
+      } else if (isLastTo) {
         labelParts.push("直前の移動先");
       } else if (isLastFrom) {
         labelParts.push("直前の移動元");
       }
       square.setAttribute("aria-label", labelParts.join(" "));
+
+      if (canInteract) {
+        square.addEventListener("click", () => handleSquareClick(file, rank));
+      }
 
       if (HOSHI_SQUARE_KEYS.has(`${row},${col}`)) {
         const hoshi = element("span", "board-hoshi");
@@ -747,10 +1441,16 @@ function renderBoard() {
         square.appendChild(hoshi);
       }
 
-      if (isLastFrom && !piece) {
+      if (isLastFrom && !piece && !legalTarget) {
         const fromMarker = element("span", "last-from-marker");
         fromMarker.setAttribute("aria-hidden", "true");
         square.appendChild(fromMarker);
+      }
+
+      if (legalTarget && !piece) {
+        const dot = element("span", "legal-move-dot");
+        dot.setAttribute("aria-hidden", "true");
+        square.appendChild(dot);
       }
 
       if (piece) {
@@ -828,22 +1528,38 @@ function updateMoveSelection() {
 function renderPosition() {
   if (!state.record) return;
 
-  const record = state.record;
-  const current = record.current;
+  const activePosition = getActivePosition();
+  const turn =
+    activePosition.color === Color.BLACK ? "先手" : "後手";
 
   renderBoard();
 
-  const turn =
-    record.position.color === Color.BLACK ? "先手" : "後手";
-
-  positionStatus.textContent =
-    current.ply === 0
-      ? `開始局面 · 手番：${turn}`
-      : `${current.ply}手目 · ${current.displayText} · 次の手番：${turn}`;
+  if (state.branch) {
+    const branch = state.branch;
+    if (branch.cursor === 0) {
+      positionStatus.textContent =
+        branch.basePly === 0
+          ? `一時分岐（基準：開始局面） · 手番：${turn}`
+          : `一時分岐（基準：${branch.basePly}手目） · 次の手番：${turn}`;
+    } else {
+      const lastMove = branch.moves[branch.cursor - 1];
+      positionStatus.textContent =
+        `一時分岐 +${branch.cursor}手（${lastMove.ply}手目相当） · ${lastMove.displayText} · 次の手番：${turn}`;
+    }
+  } else {
+    const current = state.record.current;
+    positionStatus.textContent =
+      current.ply === 0
+        ? `開始局面 · 手番：${turn}`
+        : `${current.ply}手目 · ${current.displayText} · 次の手番：${turn}`;
+  }
 
   updateNavigation();
   updateMoveSelection();
-  evaluationChart?.setCurrentPly(current.ply);
+  updateControlStates();
+  evaluationChart?.setCurrentPly(
+    state.branch ? state.branch.basePly : state.record.current.ply
+  );
 }
 
 function renderMoveList() {
@@ -874,8 +1590,7 @@ function renderMoveList() {
     button.append(number, move);
 
     button.addEventListener("click", () => {
-      state.record.goto(node.ply);
-      renderPosition();
+      exitBranchToMain({ targetPly: node.ply });
 
       button.scrollIntoView({
         block: "nearest",
@@ -964,7 +1679,12 @@ function loadKifu() {
       state.record = imported;
       state.moveNodes = nodes;
       state.loadedKifuText = text;
-      startAnalysisButton.disabled = false;
+      state.branch = null;
+      state.studyResult = null;
+      clearSelection();
+      renderStudyResult();
+      studyStatus.textContent =
+        "検討したい局面を表示し、「この局面を検討」を押してください。";
       state.analysisResults = [];
       renderAnalysisResults();
 
@@ -972,7 +1692,7 @@ function loadKifu() {
       setKifuInputCollapsed(true);
 
       showNotice(
-        `棋譜を読み込みました（全${imported.length}手）。右側の「解析開始」または矢印ボタンで局面を確認できます。`,
+        `棋譜を読み込みました（全${imported.length}手）。盤上の駒や持ち駒を動かして分岐検討したり、「この局面を検討」で10手先まで調べられます。`,
         "success"
       );
     } catch (error) {
@@ -1006,34 +1726,58 @@ flipBoardButton.addEventListener("click", () => {
   renderBoard();
 });
 
+promoteConfirmButton.addEventListener("click", () => {
+  resolvePendingPromotion(true);
+});
+
+promoteDeclineButton.addEventListener("click", () => {
+  resolvePendingPromotion(false);
+});
+
+promoteCancelButton.addEventListener("click", () => {
+  clearSelection({ rerender: true });
+});
+
+branchUndoButton.addEventListener("click", undoBranchMove);
+branchReturnButton.addEventListener("click", () => exitBranchToMain());
+
+function stepActivePosition(action) {
+  if (!state.record) return;
+  clearSelection();
+
+  if (state.branch) {
+    const maxCursor = state.branch.moves.length;
+    if (action === "first") {
+      state.branch.cursor = 0;
+    } else if (action === "back") {
+      state.branch.cursor = Math.max(0, state.branch.cursor - 1);
+    } else if (action === "forward") {
+      state.branch.cursor = Math.min(maxCursor, state.branch.cursor + 1);
+    } else if (action === "last") {
+      state.branch.cursor = maxCursor;
+    }
+    state.branch.record.goto(state.branch.cursor);
+    renderPosition();
+    return;
+  }
+
+  if (action === "first") {
+    state.record.goto(0);
+  } else if (action === "back") {
+    state.record.goBack();
+  } else if (action === "forward") {
+    state.record.goForward();
+  } else if (action === "last") {
+    state.record.goto(state.record.length);
+  }
+  renderPosition();
+}
+
 // 前後の移動
-firstButton.addEventListener("click", () => {
-  if (!state.record) return;
-
-  state.record.goto(0);
-  renderPosition();
-});
-
-backButton.addEventListener("click", () => {
-  if (!state.record) return;
-
-  state.record.goBack();
-  renderPosition();
-});
-
-forwardButton.addEventListener("click", () => {
-  if (!state.record) return;
-
-  state.record.goForward();
-  renderPosition();
-});
-
-lastButton.addEventListener("click", () => {
-  if (!state.record) return;
-
-  state.record.goto(state.record.length);
-  renderPosition();
-});
+firstButton.addEventListener("click", () => stepActivePosition("first"));
+backButton.addEventListener("click", () => stepActivePosition("back"));
+forwardButton.addEventListener("click", () => stepActivePosition("forward"));
+lastButton.addEventListener("click", () => stepActivePosition("last"));
 
 // キーボードによる局面移動
 document.addEventListener("keydown", (event) => {
@@ -1051,22 +1795,26 @@ document.addEventListener("keydown", (event) => {
     return;
   }
 
+  if (event.key === "Escape") {
+    if (state.pendingPromotion || state.selection) {
+      event.preventDefault();
+      clearSelection({ rerender: true });
+    }
+    return;
+  }
+
   if (event.key === "ArrowLeft") {
     event.preventDefault();
-    state.record.goBack();
-    renderPosition();
+    stepActivePosition("back");
   } else if (event.key === "ArrowRight") {
     event.preventDefault();
-    state.record.goForward();
-    renderPosition();
+    stepActivePosition("forward");
   } else if (event.key === "Home") {
     event.preventDefault();
-    state.record.goto(0);
-    renderPosition();
+    stepActivePosition("first");
   } else if (event.key === "End") {
     event.preventDefault();
-    state.record.goto(state.record.length);
-    renderPosition();
+    stepActivePosition("last");
   }
 });
 
@@ -1074,7 +1822,7 @@ document.addEventListener("keydown", (event) => {
 loadButton.addEventListener("click", loadKifu);
 
 engineSelect.addEventListener("change", () => {
-  if (state.analysisRunning) {
+  if (state.analysisRunning || state.studyRunning) {
     engineSelect.value = getEngineId();
     return;
   }
@@ -1103,10 +1851,16 @@ engineSelect.addEventListener("change", () => {
 
   engineStatus.textContent =
     `使用するエンジンを「${ENGINE_CONFIGS[nextEngineId].label}」に切り替えました。`;
+  if (state.record) {
+    studyStatus.textContent =
+      `使用するエンジンを「${ENGINE_CONFIGS[nextEngineId].label}」に切り替えました。「この局面を検討」で再検討できます。`;
+  }
 });
 
 // 入力のクリア
 clearButton.addEventListener("click", () => {
+  if (state.analysisRunning || state.studyRunning) return;
+
   input.value = "";
 
   state.record = null;
@@ -1114,6 +1868,9 @@ clearButton.addEventListener("click", () => {
   state.loadedKifuText = "";
   state.analysisResults = [];
   state.analysisCancelled = false;
+  state.branch = null;
+  state.studyResult = null;
+  clearSelection();
 
   meta.textContent = "棋譜はまだ読み込まれていません。";
   moveCountLabel.textContent = "0手";
@@ -1129,6 +1886,9 @@ clearButton.addEventListener("click", () => {
   );
 
   positionStatus.textContent = "開始局面";
+  studyStatus.textContent =
+    "棋譜を読み込み、検討したい局面を表示して実行してください。";
+  renderStudyResult();
 
   analysisProgress.replaceChildren(
     element(
@@ -1138,22 +1898,19 @@ clearButton.addEventListener("click", () => {
     )
   );
 
-  startAnalysisButton.disabled = true;
-  stopAnalysisButton.disabled = true;
   setKifuInputCollapsed(false);
-
   updateNavigation();
+  updateControlStates();
 
-  if (!state.analysisRunning) {
-    disposeAllEngines();
-    clearSharedEngineCaches();
-  }
+  disposeAllEngines();
+  clearSharedEngineCaches();
 
   showNotice("入力と読み込んだ棋譜をクリアしました。");
 });
 
 renderEmptyBoardGrid();
 updateNavigation();
+updateControlStates();
 
 function normalizeInfoToSentePerspective(info, sentePerspectiveSign) {
   if (!info?.score || !Number.isFinite(info.score.value)) {
@@ -1403,8 +2160,7 @@ function renderAnalysisResults() {
     row.addEventListener("click", () => {
       if (!state.record) return;
 
-      state.record.goto(result.ply);
-      renderPosition();
+      exitBranchToMain({ targetPly: result.ply });
 
       row.scrollIntoView({
         block: "nearest",
@@ -1435,8 +2191,7 @@ function renderAnalysisResults() {
       onSelectPly: (ply) => {
         if (!state.record) return;
 
-        state.record.goto(ply);
-        renderPosition();
+        exitBranchToMain({ targetPly: ply });
       },
     });
 
@@ -1577,19 +2332,15 @@ function formatCompletedStatus(decision, summary) {
 }
 
 async function startAnalysis() {
-  if (!state.record || state.analysisRunning) return;
+  if (!state.record || state.analysisRunning || state.studyRunning || state.branch) return;
 
+  clearSelection();
   state.analysisRunning = true;
   state.analysisCancelled = false;
   state.analysisResults = [];
 
-  startAnalysisButton.disabled = true;
-  stopAnalysisButton.disabled = false;
-  loadButton.disabled = true;
-  sampleButton.disabled = true;
-  clearButton.disabled = true;
-  thinkTimeSelect.disabled = true;
-  engineSelect.disabled = true;
+  updateControlStates();
+  renderBoard();
 
   let rafId = null;
   let latestProgressText = "";
@@ -1895,15 +2646,356 @@ async function startAnalysis() {
     }
     activeScheduler = null;
     state.analysisRunning = false;
-    startAnalysisButton.disabled = !state.record;
-    stopAnalysisButton.disabled = true;
-    loadButton.disabled = false;
-    sampleButton.disabled = false;
-    clearButton.disabled = false;
-    thinkTimeSelect.disabled = false;
-    engineSelect.disabled = false;
+    updateControlStates();
+    if (state.record) {
+      renderBoard();
+    }
   }
 }
+
+function buildStudyPvMoves(baseSfen, tokens, maxPlies = MAX_STUDY_PV_PLIES) {
+  const pvMoves = [];
+  let endingLabel = "";
+
+  if (!Array.isArray(tokens) || tokens.length === 0) {
+    return { pvMoves, endingLabel };
+  }
+
+  const tempRecord = Record.newByUSI(`sfen ${baseSfen}`);
+  if (tempRecord instanceof Error) {
+    return { pvMoves, endingLabel };
+  }
+
+  for (const rawToken of tokens.slice(0, maxPlies)) {
+    const token = String(rawToken || "").trim();
+    if (!token) break;
+
+    if (Object.hasOwn(SPECIAL_BEST_MOVE_LABELS, token)) {
+      endingLabel = SPECIAL_BEST_MOVE_LABELS[token];
+      break;
+    }
+
+    const move = tempRecord.position.createMoveByUSI(token);
+    if (!move || !tempRecord.position.isValidMove(move)) {
+      break;
+    }
+
+    if (!tempRecord.append(move)) {
+      break;
+    }
+
+    pvMoves.push({
+      step: pvMoves.length + 1,
+      usi: token,
+      displayText: tempRecord.current.displayText || token,
+      sfen: tempRecord.position.sfen,
+    });
+  }
+
+  return { pvMoves, endingLabel };
+}
+
+function renderStudyResult() {
+  const result = state.studyResult;
+  if (!result) {
+    studyResultContainer.hidden = true;
+    studyResultContainer.replaceChildren();
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+
+  const summary = element("div", "analysis-study-summary tabular-nums");
+  const evalText = formatEvaluation(result.info).replace(/^評価値：/, "");
+  const depthText =
+    result.info?.depth !== null && result.info?.depth !== undefined
+      ? `深さ ${result.info.depth}`
+      : "深さ —";
+  const parts = [result.targetLabel, result.targetTurn, evalText, depthText];
+  parts.forEach((part, idx) => {
+    if (idx > 0) {
+      const sep = element("span", "analysis-study-sep", "·");
+      sep.setAttribute("aria-hidden", "true");
+      summary.appendChild(sep);
+    }
+    summary.appendChild(element("span", "", part));
+  });
+  fragment.appendChild(summary);
+
+  if (result.pvMoves.length > 0) {
+    const list = element("div", "analysis-study-pv-list");
+    list.setAttribute("role", "list");
+    list.setAttribute("aria-label", "最善手順（最大10手先）");
+
+    for (const pvMove of result.pvMoves) {
+      const btn = element("button", "analysis-study-pv-button");
+      btn.type = "button";
+      btn.setAttribute("role", "listitem");
+      btn.disabled = !isBoardInteractive();
+      btn.setAttribute(
+        "aria-label",
+        `${pvMove.step}手先 ${pvMove.displayText} の局面を一時分岐で表示`
+      );
+      btn.append(
+        element("span", "analysis-study-pv-step tabular-nums", `${pvMove.step}.`),
+        element("span", "analysis-study-pv-move", pvMove.displayText)
+      );
+      btn.addEventListener("click", () => {
+        applyStudyPvAsBranch(pvMove.step);
+      });
+      list.appendChild(btn);
+    }
+
+    fragment.appendChild(list);
+
+    const footer = element("div", "analysis-study-footer-actions");
+    const expandButton = element(
+      "button",
+      "analysis-button analysis-button--compact",
+      `${result.pvMoves.length}手すべてを分岐に展開`
+    );
+    expandButton.type = "button";
+    expandButton.disabled = !isBoardInteractive();
+    expandButton.addEventListener("click", () => {
+      applyStudyPvAsBranch(result.pvMoves.length);
+    });
+    footer.appendChild(expandButton);
+    fragment.appendChild(footer);
+  } else if (result.endingLabel) {
+    fragment.appendChild(
+      element("div", "analysis-placeholder", `終局・特殊手：${result.endingLabel}`)
+    );
+  } else if (result.finished) {
+    fragment.appendChild(
+      element("div", "analysis-placeholder", "読み筋を取得できませんでした。")
+    );
+  } else {
+    fragment.appendChild(
+      element("div", "analysis-placeholder", "最善手順を探索しています...")
+    );
+  }
+
+  studyResultContainer.hidden = false;
+  studyResultContainer.replaceChildren(fragment);
+}
+
+async function startStudy() {
+  if (!state.record || state.analysisRunning || state.studyRunning) return;
+
+  const activePosition = getActivePosition();
+  if (!activePosition) return;
+
+  clearSelection();
+
+  const targetSfen = activePosition.sfen;
+  const targetLabel = getTargetPositionLabel();
+  const targetTurn = activePosition.color === Color.BLACK ? "先手番" : "後手番";
+  const sentePerspectiveSign = activePosition.color === Color.BLACK ? 1 : -1;
+  const targetBasePly = state.branch
+    ? state.branch.basePly
+    : state.record.current.ply;
+  const prefixMoves = state.branch
+    ? state.branch.moves.slice(0, state.branch.cursor).map((m) => ({ usi: m.usi }))
+    : [];
+
+  const thinkSeconds = Number(thinkTimeSelect.value);
+  const engineId = getEngineId();
+  const engineConfig = ENGINE_CONFIGS[engineId];
+
+  const session = {
+    userCancelled: false,
+    interruptedByBackground: false,
+    engine: null,
+  };
+  activeStudySession = session;
+
+  state.studyRunning = true;
+  state.studyCancelled = false;
+  state.studyResult = {
+    targetLabel,
+    targetTurn,
+    targetBasePly,
+    targetSfen,
+    prefixMoves,
+    info: null,
+    bestmove: null,
+    pvMoves: [],
+    endingLabel: "",
+    finished: false,
+  };
+
+  updateControlStates();
+  renderBoard();
+  renderStudyResult();
+  studyStatus.textContent =
+    `${engineConfig.label}で${targetLabel}を検討中（${thinkSeconds}秒）...`;
+
+  let rafId = null;
+  let dirty = false;
+  const scheduleStudyRender = () => {
+    dirty = true;
+    if (rafId !== null) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      if (!dirty) return;
+      dirty = false;
+      renderStudyResult();
+    });
+  };
+
+  try {
+    await pendingDisposePromise;
+    if (session.userCancelled || session.interruptedByBackground) return;
+
+    const engine = getOrCreateEngine(0, engineId);
+    session.engine = engine;
+
+    if (!engine.ready) {
+      studyStatus.textContent = `${engineConfig.label}を初期化しています...`;
+      await engine.initialize();
+    }
+
+    if (session.userCancelled || session.interruptedByBackground) return;
+
+    studyStatus.textContent =
+      `${engineConfig.label}で${targetLabel}を検討中（${thinkSeconds}秒）...`;
+
+    const result = await engine.analyze(
+      `position sfen ${targetSfen}`,
+      thinkSeconds,
+      {
+        onInfo: (info) => {
+          if (session.userCancelled || session.interruptedByBackground) return;
+          const normalizedInfo = normalizeInfoToSentePerspective(
+            info,
+            sentePerspectiveSign
+          );
+          const { pvMoves, endingLabel } = buildStudyPvMoves(
+            targetSfen,
+            info.pv,
+            MAX_STUDY_PV_PLIES
+          );
+          state.studyResult = {
+            ...state.studyResult,
+            info: normalizedInfo,
+            pvMoves: pvMoves.length > 0 ? pvMoves : state.studyResult.pvMoves,
+            endingLabel: endingLabel || state.studyResult.endingLabel,
+          };
+          scheduleStudyRender();
+        },
+      }
+    );
+
+    if (session.userCancelled || result.cancelled) {
+      state.studyResult = {
+        ...state.studyResult,
+        finished: true,
+      };
+      studyStatus.textContent = "検討を停止しました。";
+      return;
+    }
+
+    const normalizedFinalInfo = result.info
+      ? normalizeInfoToSentePerspective(result.info, sentePerspectiveSign)
+      : state.studyResult.info;
+
+    const finalTokens =
+      result.info?.pv?.length > 0
+        ? result.info.pv
+        : result.bestmove
+          ? [result.bestmove]
+          : [];
+    const { pvMoves, endingLabel } = buildStudyPvMoves(
+      targetSfen,
+      finalTokens,
+      MAX_STUDY_PV_PLIES
+    );
+
+    state.studyResult = {
+      ...state.studyResult,
+      info: normalizedFinalInfo,
+      bestmove: result.bestmove,
+      pvMoves: pvMoves.length > 0 ? pvMoves : state.studyResult.pvMoves,
+      endingLabel:
+        endingLabel ||
+        (result.bestmove && Object.hasOwn(SPECIAL_BEST_MOVE_LABELS, result.bestmove)
+          ? SPECIAL_BEST_MOVE_LABELS[result.bestmove]
+          : state.studyResult.endingLabel),
+      finished: true,
+    };
+
+    const shownPlies = state.studyResult.pvMoves.length;
+    studyStatus.textContent =
+      shownPlies > 0
+        ? `検討完了（${engineConfig.label} · ${shownPlies}手先まで表示）。手順をクリックすると一時分岐で盤面確認できます。`
+        : `検討完了（${engineConfig.label}）。`;
+  } catch (error) {
+    if (session.interruptedByBackground) {
+      studyStatus.textContent =
+        "バックグラウンド移行のため検討を停止しました。必要な場合は再度「この局面を検討」を押してください。";
+      return;
+    }
+
+    if (session.userCancelled) {
+      studyStatus.textContent = "検討を停止しました。";
+      return;
+    }
+
+    console.error("指定局面検討エラー:", error);
+    if (isOutOfMemoryError(error)) {
+      disposeAllEngines();
+      clearSharedEngineCaches();
+      studyStatus.textContent =
+        "検討エラー：メモリ不足（out of memory）が発生しました。他のタブを閉じるか、軽量な「水匠」へ切り替えてお試しください。";
+    } else {
+      studyStatus.textContent =
+        `検討エラー：${error?.message || String(error)}`;
+    }
+    if (state.studyResult) {
+      state.studyResult = { ...state.studyResult, finished: true };
+    }
+  } finally {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (activeStudySession === session) {
+      activeStudySession = null;
+    }
+    state.studyRunning = false;
+    updateControlStates();
+    if (state.record) {
+      renderBoard();
+    }
+    renderStudyResult();
+  }
+}
+
+async function stopStudy() {
+  if (!state.studyRunning || !activeStudySession) return;
+
+  state.studyCancelled = true;
+  activeStudySession.userCancelled = true;
+  stopStudyButton.disabled = true;
+  studyStatus.textContent = "検討を停止しています。";
+
+  try {
+    const engine = activeStudySession.engine;
+    if (engine) {
+      if (engine.phase === "thinking") {
+        await engine.stop();
+      } else {
+        await disposeEngineAt(0);
+      }
+    }
+  } catch (error) {
+    console.error("検討停止エラー:", error);
+    disposeEngineAt(0);
+  }
+}
+
+studyButton.addEventListener("click", startStudy);
+stopStudyButton.addEventListener("click", stopStudy);
 
 startAnalysisButton.addEventListener("click", startAnalysis);
 
@@ -1937,6 +3029,13 @@ stopAnalysisButton.addEventListener("click", async () => {
 
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
+    if (state.studyRunning && activeStudySession) {
+      activeStudySession.interruptedByBackground = true;
+      disposeAllEngines();
+      clearSharedEngineCaches();
+      return;
+    }
+
     const session = activeAnalysisSession;
     if (state.analysisRunning && session && !session.userCancelled) {
       session.interruptedByBackground = true;
@@ -1978,6 +3077,9 @@ document.addEventListener("visibilitychange", () => {
 });
 
 window.addEventListener("pagehide", () => {
+  if (activeStudySession) {
+    activeStudySession.userCancelled = true;
+  }
   if (activeAnalysisSession) {
     activeAnalysisSession.userCancelled = true;
     activeAnalysisSession.pausedForBackground = false;
