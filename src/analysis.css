@@ -456,6 +456,7 @@ button {
   background: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
+  touch-action: manipulation;
   transition:
     border-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
     background-color 160ms cubic-bezier(0.16, 1, 0.3, 1);
@@ -464,6 +465,16 @@ button {
 .hand-area.is-active-turn {
   border-color: #6ca27e;
   background: #fbfdfb;
+}
+
+.hand-area.is-drop-target {
+  border: 1.5px dashed var(--accent-primary);
+  background: var(--accent-primary-soft);
+  cursor: pointer;
+}
+
+.hand-area.is-drop-target:hover {
+  background: #dfeee2;
 }
 
 .hand-header {
@@ -481,11 +492,13 @@ button {
   color: var(--text-secondary);
 }
 
-.hand-area.is-active-turn .hand-title {
+.hand-area.is-active-turn .hand-title,
+.hand-area.is-drop-target .hand-title {
   color: var(--accent-primary);
 }
 
-.hand-turn-indicator {
+.hand-turn-indicator,
+.hand-drop-hint {
   font-size: 12px;
   font-weight: 700;
   color: var(--accent-primary);
@@ -644,6 +657,7 @@ button {
   -webkit-appearance: none;
   container-type: inline-size;
   user-select: none;
+  touch-action: manipulation;
   transition: background-color 120ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -899,9 +913,10 @@ button {
   white-space: nowrap;
 }
 
-/* === 一時分岐コントロール === */
+/* === 一時分岐・自由操作コントロール === */
 .analysis-branch-bar {
-  margin-top: 10px;
+  width: min(100%, 548px);
+  margin: 0 auto;
   padding: 10px 12px;
   display: flex;
   flex-wrap: wrap;
