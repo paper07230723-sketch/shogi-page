@@ -127,7 +127,7 @@ app.innerHTML = `
     <header class="site-topbar">
       <div class="site-topbar-inner">
         <a class="topbar-brand" href="./index.html">
-          <span class="topbar-brand-mark" aria-hidden="true">将</span>
+          <img class="topbar-brand-mark" src="./favicon-192x192.png" alt="" width="32" height="32" decoding="async" />
           <span class="topbar-brand-title">KifuScope</span>
         </a>
 
