@@ -467,7 +467,7 @@ app.innerHTML = `
             <h2 id="study-heading">指定局面の検討（最大10手先）</h2>
 
             <p class="analysis-engine-description">
-              上記の使用エンジン・解析時間で現在局面を探索し、最善手順を最大10手先まで表示します。
+              上記の使用エンジンで1手ごとに指定時間探索し、最大10手先まで自動で分岐1手目から盤面に反映します（対応環境では2台並列で高速化）。
             </p>
 
             <div class="analysis-engine-actions">
@@ -678,7 +678,7 @@ function showNotice(message, type = "") {
 }
 
 function isFreeMode() {
-  return !state.record;
+  return !state.record && !state.branch;
 }
 
 function getActivePosition() {
@@ -697,6 +697,14 @@ function isBoardInteractive() {
 
 function getTargetPositionLabel() {
   if (state.branch) {
+    if (state.branch.isFreeBase) {
+      if (state.branch.cursor === 0) {
+        return "元の自由盤面";
+      }
+      return state.branch.sourceLabel === "AI読み筋"
+        ? `AI読み筋 ${state.branch.cursor}手目`
+        : `一時分岐 +${state.branch.cursor}手`;
+    }
     if (state.branch.cursor === 0) {
       return state.branch.basePly === 0
         ? "元の棋譜 開始局面"
@@ -769,11 +777,18 @@ function renderBranchBar() {
     return;
   }
 
-  const baseLabel =
-    branch.basePly === 0 ? "開始局面" : `${branch.basePly}手目`;
   const sourceText = branch.sourceLabel ? `${branch.sourceLabel}` : "一時分岐";
-  branchMeta.textContent =
-    `${sourceText} · 元の棋譜 ${baseLabel}から +${branch.moves.length}手 · 現在 ${branch.basePly + branch.cursor}手目相当`;
+  if (branch.isFreeBase) {
+    branchMeta.textContent =
+      `${sourceText} · 元の盤面から +${branch.moves.length}手 · 現在 ${branch.cursor}手目`;
+    branchReturnButton.textContent = "元の盤面に戻る";
+  } else {
+    const baseLabel =
+      branch.basePly === 0 ? "開始局面" : `${branch.basePly}手目`;
+    branchMeta.textContent =
+      `${sourceText} · 元の棋譜 ${baseLabel}から +${branch.moves.length}手 · 現在 ${branch.basePly + branch.cursor}手目相当`;
+    branchReturnButton.textContent = "元の棋譜に戻る";
+  }
 
   const locked = state.analysisRunning || state.studyRunning;
   branchUndoButton.disabled = locked || branch.moves.length === 0;
@@ -1052,7 +1067,7 @@ function computeLegalTargets(position, selection) {
 }
 
 function ensureBranchFromCurrent({ sourceLabel = "一時分岐" } = {}) {
-  if (!state.record) return null;
+  if (!state.record && !state.branch) return null;
 
   if (state.branch) {
     // 途中まで戻した状態で別手を指したら、カーソル以降を切り詰めて上書き
@@ -1093,7 +1108,7 @@ function ensureBranchFromCurrent({ sourceLabel = "一時分岐" } = {}) {
 }
 
 function commitMove(move, { sourceLabel = "一時分岐" } = {}) {
-  if (!state.record || !move || !isBoardInteractive()) return;
+  if ((!state.record && !state.branch) || !move || !isBoardInteractive()) return;
 
   const branch = ensureBranchFromCurrent({ sourceLabel });
   if (!branch) return;
@@ -1174,8 +1189,14 @@ function undoBranchMove() {
 }
 
 function exitBranchToMain({ targetPly = null } = {}) {
-  if (!state.record) return;
   clearSelection();
+
+  if (!state.record) {
+    state.branch = null;
+    renderPosition();
+    updateStudyPvSelection();
+    return;
+  }
 
   const restorePly =
     targetPly !== null
@@ -1187,58 +1208,57 @@ function exitBranchToMain({ targetPly = null } = {}) {
   state.branch = null;
   state.record.goto(restorePly);
   renderPosition();
+  updateStudyPvSelection();
 }
 
-function applyStudyPvAsBranch(stepCount) {
+function getActiveStudyPvStep() {
   const study = state.studyResult;
-  if (!study || !isBoardInteractive()) return;
-
-  const count = Math.max(1, Math.min(stepCount, study.pvMoves.length));
-  if (count === 0) return;
-
-  clearSelection();
-
-  if (isFreeMode()) {
-    const rebuilt = Record.newByUSI(`sfen ${study.targetSfen}`);
-    if (rebuilt instanceof Error) {
-      showNotice("読み筋の反映に失敗しました。", "error");
-      return;
-    }
-
-    let lastMove = null;
-    for (const pvMove of study.pvMoves.slice(0, count)) {
-      const mv = rebuilt.position.createMoveByUSI(pvMove.usi);
-      if (!mv || !rebuilt.append(mv)) break;
-      const from =
-        mv.from instanceof Square
-          ? { file: mv.from.file, rank: mv.from.rank }
-          : null;
-      lastMove = {
-        from,
-        to: { file: mv.to.file, rank: mv.to.rank },
-        isDrop: from === null,
-        label: rebuilt.current.displayText || pvMove.displayText,
-      };
-    }
-
-    state.freePosition = rebuilt.position.clone();
-    state.freeLastMove = lastMove;
-    renderPosition();
-    renderStudyResult();
-    return;
+  const branch = state.branch;
+  if (!study || !branch || !branch.studyId || branch.studyId !== study.id) {
+    return null;
   }
+  const prefixCount = study.prefixMoves?.length || 0;
+  const step = branch.cursor - prefixCount;
+  if (step < 1 || step > study.pvMoves.length) {
+    return null;
+  }
+  return step;
+}
 
-  // 元の棋譜上の基準位置（basePly）から、必要なら分岐の接頭辞＋読み筋を連結する
-  const basePly = study.targetBasePly;
-  state.record.goto(basePly);
-  const baseSfen = state.record.position.sfen;
-  const baseDisplayText =
-    basePly === 0 ? "開始局面" : state.record.current.displayText;
+function updateStudyPvSelection() {
+  const activeStep = getActiveStudyPvStep();
+  for (const btn of studyResultContainer.querySelectorAll(
+    ".analysis-study-pv-button"
+  )) {
+    const selected =
+      activeStep !== null && Number(btn.dataset.step) === activeStep;
+    btn.classList.toggle("is-current", selected);
+    if (selected) {
+      btn.setAttribute("aria-current", "step");
+    } else {
+      btn.removeAttribute("aria-current");
+    }
+  }
+}
+
+function syncStudyBranch(
+  study,
+  { targetStep = null, autoCursorToFirst = false } = {}
+) {
+  if (!study || study.pvMoves.length === 0) return false;
+
+  const isFreeBase = Boolean(study.isFreeBase);
+  const basePly = isFreeBase ? 0 : study.targetBasePly;
+  const baseSfen = study.branchBaseSfen || study.targetSfen;
+  const baseDisplayText = isFreeBase
+    ? "元の盤面"
+    : basePly === 0
+      ? "開始局面"
+      : study.targetBaseDisplayText || `${basePly}手目`;
 
   const rebuilt = Record.newByUSI(`sfen ${baseSfen}`);
   if (rebuilt instanceof Error) {
-    showNotice("読み筋の分岐展開に失敗しました。", "error");
-    return;
+    return false;
   }
 
   const combined = [];
@@ -1262,7 +1282,9 @@ function applyStudyPvAsBranch(stepCount) {
     });
   }
 
-  for (const pvMove of study.pvMoves.slice(0, count)) {
+  const prefixCount = combined.length;
+
+  for (const pvMove of study.pvMoves) {
     const mv = rebuilt.position.createMoveByUSI(pvMove.usi);
     if (!mv || !rebuilt.append(mv)) break;
     const from =
@@ -1281,20 +1303,69 @@ function applyStudyPvAsBranch(stepCount) {
     });
   }
 
-  if (combined.length === 0) return;
+  if (combined.length <= prefixCount) return false;
+
+  let nextCursor;
+  if (targetStep !== null) {
+    const clampedStep = Math.max(
+      1,
+      Math.min(targetStep, combined.length - prefixCount)
+    );
+    nextCursor = prefixCount + clampedStep;
+  } else if (
+    autoCursorToFirst ||
+    !state.branch ||
+    state.branch.studyId !== study.id
+  ) {
+    nextCursor = prefixCount + 1;
+  } else {
+    nextCursor = Math.max(0, Math.min(state.branch.cursor, combined.length));
+  }
+
+  rebuilt.goto(nextCursor);
 
   state.branch = {
+    isFreeBase,
+    studyId: study.id,
     basePly,
     baseSfen,
     baseDisplayText,
     sourceLabel: "AI読み筋",
     record: rebuilt,
     moves: combined,
-    cursor: combined.length,
+    cursor: nextCursor,
   };
 
   renderPosition();
-  renderStudyResult();
+  updateStudyPvSelection();
+  return true;
+}
+
+function applyStudyPvAsBranch(stepCount) {
+  const study = state.studyResult;
+  if (!study || !isBoardInteractive()) return;
+
+  const count = Math.max(1, Math.min(stepCount, study.pvMoves.length));
+  if (count === 0) return;
+
+  clearSelection();
+
+  const prefixCount = study.prefixMoves?.length || 0;
+  if (
+    state.branch &&
+    state.branch.studyId === study.id &&
+    state.branch.moves.length === prefixCount + study.pvMoves.length
+  ) {
+    state.branch.cursor = prefixCount + count;
+    state.branch.record.goto(state.branch.cursor);
+    renderPosition();
+    updateStudyPvSelection();
+    return;
+  }
+
+  if (!syncStudyBranch(study, { targetStep: count })) {
+    showNotice("読み筋の分岐展開に失敗しました。", "error");
+  }
 }
 
 function handleHandPieceClick(pieceType, color) {
@@ -1495,10 +1566,10 @@ function handleSquareClick(file, rank) {
 }
 
 function updateNavigation() {
-  const available = Boolean(state.record);
+  const available = Boolean(state.record || state.branch);
   const currentPly = state.branch
     ? state.branch.cursor
-    : available
+    : state.record
       ? state.record.current.ply
       : 0;
   const totalPly = state.branch
@@ -1930,7 +2001,17 @@ function renderPosition() {
 
   if (state.branch) {
     const branch = state.branch;
-    if (branch.cursor === 0) {
+    const sourceText = branch.sourceLabel || "一時分岐";
+    if (branch.isFreeBase) {
+      if (branch.cursor === 0) {
+        positionStatus.textContent =
+          `${sourceText}（元の盤面） · 手番：${turn}`;
+      } else {
+        const lastMove = branch.moves[branch.cursor - 1];
+        positionStatus.textContent =
+          `${sourceText} +${branch.cursor}手 · ${lastMove.displayText} · 次の手番：${turn}`;
+      }
+    } else if (branch.cursor === 0) {
       positionStatus.textContent =
         branch.basePly === 0
           ? `一時分岐（基準：開始局面） · 手番：${turn}`
@@ -1951,9 +2032,12 @@ function renderPosition() {
   updateNavigation();
   updateMoveSelection();
   updateControlStates();
-  evaluationChart?.setCurrentPly(
-    state.branch ? state.branch.basePly : state.record.current.ply
-  );
+  updateStudyPvSelection();
+  if (state.record) {
+    evaluationChart?.setCurrentPly(
+      state.branch ? state.branch.basePly : state.record.current.ply
+    );
+  }
 }
 
 function renderMoveList() {
@@ -2147,7 +2231,7 @@ for (const container of [handTopContainer, handBottomContainer]) {
 }
 
 function stepActivePosition(action) {
-  if (!state.record) return;
+  if (!state.record && !state.branch) return;
   clearSelection();
 
   if (state.branch) {
@@ -2207,7 +2291,7 @@ document.addEventListener("keydown", (event) => {
     return;
   }
 
-  if (!state.record) return;
+  if (!state.record && !state.branch) return;
 
   if (event.key === "ArrowLeft") {
     event.preventDefault();
@@ -3053,47 +3137,47 @@ async function startAnalysis() {
   }
 }
 
-function buildStudyPvMoves(baseSfen, tokens, maxPlies = MAX_STUDY_PV_PLIES) {
-  const pvMoves = [];
-  let endingLabel = "";
-
-  if (!Array.isArray(tokens) || tokens.length === 0) {
-    return { pvMoves, endingLabel };
+function formatCompactEval(info) {
+  if (!info?.score || !Number.isFinite(info.score.value)) {
+    return "";
   }
-
-  const tempRecord = Record.newByUSI(`sfen ${baseSfen}`);
-  if (tempRecord instanceof Error) {
-    return { pvMoves, endingLabel };
+  const { type, value } = info.score;
+  if (type === "mate") {
+    if (value === 0) return "詰み";
+    const winner = value > 0 ? "先手" : "後手";
+    return `${winner}${Math.abs(value)}手詰`;
   }
-
-  for (const rawToken of tokens.slice(0, maxPlies)) {
-    const token = String(rawToken || "").trim();
-    if (!token) break;
-
-    if (Object.hasOwn(SPECIAL_BEST_MOVE_LABELS, token)) {
-      endingLabel = SPECIAL_BEST_MOVE_LABELS[token];
-      break;
-    }
-
-    const move = tempRecord.position.createMoveByUSI(token);
-    if (!move || !tempRecord.position.isValidMove(move)) {
-      break;
-    }
-
-    if (!tempRecord.append(move)) {
-      break;
-    }
-
-    pvMoves.push({
-      step: pvMoves.length + 1,
-      usi: token,
-      displayText: tempRecord.current.displayText || token,
-      sfen: tempRecord.position.sfen,
-    });
-  }
-
-  return { pvMoves, endingLabel };
+  return value > 0 ? `+${value}` : String(value);
 }
+
+function getSenteSignForSfen(sfen) {
+  const pos = Position.newBySFEN(sfen);
+  if (!pos) return 1;
+  return pos.color === Color.BLACK ? 1 : -1;
+}
+
+function applySingleUsiMove(sfen, rawToken) {
+  const token = String(rawToken || "").trim();
+  if (!token || Object.hasOwn(SPECIAL_BEST_MOVE_LABELS, token)) {
+    return null;
+  }
+
+  const tempRecord = Record.newByUSI(`sfen ${sfen}`);
+  if (tempRecord instanceof Error) return null;
+
+  const move = tempRecord.position.createMoveByUSI(token);
+  if (!move || !tempRecord.position.isValidMove(move)) return null;
+  if (!tempRecord.append(move)) return null;
+
+  return {
+    usi: token,
+    displayText: tempRecord.current.displayText || token,
+    sfen: tempRecord.position.sfen,
+    color: tempRecord.position.color,
+  };
+}
+
+let studySequenceCounter = 0;
 
 function renderStudyResult() {
   const result = state.studyResult;
@@ -3106,12 +3190,19 @@ function renderStudyResult() {
   const fragment = document.createDocumentFragment();
 
   const summary = element("div", "analysis-study-summary tabular-nums");
-  const evalText = formatEvaluation(result.info).replace(/^評価値：/, "");
-  const depthText =
-    result.info?.depth !== null && result.info?.depth !== undefined
-      ? `深さ ${result.info.depth}`
-      : "深さ —";
-  const parts = [result.targetLabel, result.targetTurn, evalText, depthText];
+  const modeParts = [
+    `${result.perMoveSeconds}秒/手`,
+    result.parallel ? "2台並列" : "1台",
+    `${result.pvMoves.length}/${MAX_STUDY_PV_PLIES}手`,
+  ];
+  const primaryInfo = result.pvMoves[0]?.info || result.info;
+  const evalText = primaryInfo
+    ? formatEvaluation(primaryInfo).replace(/^評価値：/, "")
+    : null;
+  const parts = [result.targetLabel, result.targetTurn, ...modeParts];
+  if (evalText) {
+    parts.push(evalText);
+  }
   parts.forEach((part, idx) => {
     if (idx > 0) {
       const sep = element("span", "analysis-study-sep", "·");
@@ -3123,6 +3214,7 @@ function renderStudyResult() {
   fragment.appendChild(summary);
 
   if (result.pvMoves.length > 0) {
+    const activeStep = getActiveStudyPvStep();
     const list = element("div", "analysis-study-pv-list");
     list.setAttribute("role", "list");
     list.setAttribute("aria-label", "最善手順（最大10手先）");
@@ -3130,18 +3222,32 @@ function renderStudyResult() {
     for (const pvMove of result.pvMoves) {
       const btn = element("button", "analysis-study-pv-button");
       btn.type = "button";
+      btn.dataset.step = String(pvMove.step);
       btn.setAttribute("role", "listitem");
       btn.disabled = !isBoardInteractive();
+      const selected = activeStep !== null && pvMove.step === activeStep;
+      if (selected) {
+        btn.classList.add("is-current");
+        btn.setAttribute("aria-current", "step");
+      }
+      const compactEval = formatCompactEval(pvMove.info);
       btn.setAttribute(
         "aria-label",
-        isFreeMode()
-          ? `${pvMove.step}手先 ${pvMove.displayText} の局面を盤面に表示`
-          : `${pvMove.step}手先 ${pvMove.displayText} の局面を一時分岐で表示`
+        `${pvMove.step}手先 ${pvMove.displayText}${compactEval ? `（評価値 ${compactEval}）` : ""} の局面を盤面に表示`
       );
       btn.append(
-        element("span", "analysis-study-pv-step tabular-nums", `${pvMove.step}.`),
+        element(
+          "span",
+          "analysis-study-pv-step tabular-nums",
+          `${pvMove.step}.`
+        ),
         element("span", "analysis-study-pv-move", pvMove.displayText)
       );
+      if (compactEval) {
+        btn.append(
+          element("span", "analysis-study-pv-eval tabular-nums", compactEval)
+        );
+      }
       btn.addEventListener("click", () => {
         applyStudyPvAsBranch(pvMove.step);
       });
@@ -3149,22 +3255,6 @@ function renderStudyResult() {
     }
 
     fragment.appendChild(list);
-
-    const footer = element("div", "analysis-study-footer-actions");
-    const expandButton = element(
-      "button",
-      "analysis-button analysis-button--compact",
-      isFreeMode()
-        ? `${result.pvMoves.length}手すべてを盤面に反映`
-        : `${result.pvMoves.length}手すべてを分岐に展開`
-    );
-    expandButton.type = "button";
-    expandButton.disabled = !isBoardInteractive();
-    expandButton.addEventListener("click", () => {
-      applyStudyPvAsBranch(result.pvMoves.length);
-    });
-    footer.appendChild(expandButton);
-    fragment.appendChild(footer);
   } else if (result.endingLabel) {
     fragment.appendChild(
       element("div", "analysis-placeholder", `終局・特殊手：${result.endingLabel}`)
@@ -3181,6 +3271,19 @@ function renderStudyResult() {
 
   studyResultContainer.hidden = false;
   studyResultContainer.replaceChildren(fragment);
+}
+
+async function stopStudyEngineSafely(engine, poolIndex) {
+  if (!engine) return;
+  try {
+    if (engine.phase === "thinking") {
+      await engine.stop();
+    } else if (engine.phase === "error" || engine.disposed) {
+      await disposeEngineAt(poolIndex);
+    }
+  } catch {
+    await disposeEngineAt(poolIndex);
+  }
 }
 
 async function startStudy() {
@@ -3200,38 +3303,67 @@ async function startStudy() {
 
   clearSelection();
 
+  const isFreeBase = !state.record;
   const targetSfen = activePosition.sfen;
   const targetLabel = getTargetPositionLabel();
   const targetTurn = activePosition.color === Color.BLACK ? "先手番" : "後手番";
-  const sentePerspectiveSign = activePosition.color === Color.BLACK ? 1 : -1;
   const targetBasePly = state.record
     ? state.branch
       ? state.branch.basePly
       : state.record.current.ply
     : 0;
+  let branchBaseSfen = targetSfen;
+  let targetBaseDisplayText = "開始局面";
+  if (state.record) {
+    if (state.branch) {
+      branchBaseSfen = state.branch.baseSfen;
+      targetBaseDisplayText = state.branch.baseDisplayText;
+    } else {
+      targetBaseDisplayText =
+        targetBasePly === 0 ? "開始局面" : state.record.current.displayText;
+    }
+  } else if (state.branch) {
+    branchBaseSfen = state.branch.baseSfen;
+    targetBaseDisplayText = state.branch.baseDisplayText || "元の盤面";
+  }
+
   const prefixMoves = state.branch
     ? state.branch.moves.slice(0, state.branch.cursor).map((m) => ({ usi: m.usi }))
     : [];
 
-  const thinkSeconds = Number(thinkTimeSelect.value);
+  const perMoveSeconds = Number(thinkTimeSelect.value);
   const engineId = getEngineId();
   const engineConfig = ENGINE_CONFIGS[engineId];
+  const workerDecision = determineWorkerCount({
+    threads: engineConfig.threads,
+    positionCount: MAX_STUDY_PV_PLIES,
+  });
+  let useParallel = workerDecision.workerCount >= 2;
+
+  studySequenceCounter += 1;
+  const studyId = `study-${studySequenceCounter}`;
 
   const session = {
     userCancelled: false,
     interruptedByBackground: false,
-    engine: null,
+    engines: [],
   };
   activeStudySession = session;
 
   state.studyRunning = true;
   state.studyCancelled = false;
   state.studyResult = {
+    id: studyId,
+    isFreeBase,
     targetLabel,
     targetTurn,
     targetBasePly,
+    targetBaseDisplayText,
+    branchBaseSfen,
     targetSfen,
     prefixMoves,
+    perMoveSeconds,
+    parallel: useParallel,
     info: null,
     bestmove: null,
     pvMoves: [],
@@ -3241,9 +3373,15 @@ async function startStudy() {
 
   updateControlStates();
   renderBoard();
+  renderBranchBar();
+  renderFreeBar();
   renderStudyResult();
+
+  const totalEstimate = useParallel
+    ? Math.ceil((MAX_STUDY_PV_PLIES * perMoveSeconds) / 2)
+    : MAX_STUDY_PV_PLIES * perMoveSeconds;
   studyStatus.textContent =
-    `${engineConfig.label}で${targetLabel}を検討中（${thinkSeconds}秒）...`;
+    `${engineConfig.label}で${targetLabel}を検討中（${perMoveSeconds}秒/手 · ${useParallel ? "2台並列" : "1台"} · 目安約${totalEstimate}秒）...`;
 
   let rafId = null;
   let dirty = false;
@@ -3262,88 +3400,285 @@ async function startStudy() {
     await pendingDisposePromise;
     if (session.userCancelled || session.interruptedByBackground) return;
 
-    const engine = getOrCreateEngine(0, engineId);
-    session.engine = engine;
+    const engine0 = getOrCreateEngine(0, engineId);
+    session.engines = [engine0];
 
-    if (!engine.ready) {
-      studyStatus.textContent = `${engineConfig.label}を初期化しています...`;
-      await engine.initialize();
+    let engine1 = null;
+    if (useParallel) {
+      try {
+        engine1 = getOrCreateEngine(1, engineId);
+        session.engines = [engine0, engine1];
+      } catch {
+        useParallel = false;
+        engine1 = null;
+      }
+    }
+
+    if (!engine0.ready || (useParallel && engine1 && !engine1.ready)) {
+      studyStatus.textContent = useParallel
+        ? `${engineConfig.label}を2台並列で初期化しています...`
+        : `${engineConfig.label}を初期化しています...`;
+
+      const initTasks = [];
+      if (!engine0.ready) {
+        initTasks.push(engine0.initialize());
+      }
+      if (useParallel && engine1 && !engine1.ready) {
+        initTasks.push(
+          engine1.initialize().catch((error) => {
+            if (isOutOfMemoryError(error)) {
+              throw error;
+            }
+            console.warn("2台目の検討エンジン初期化に失敗したため1台で続行します:", error);
+            useParallel = false;
+            engine1 = null;
+            session.engines = [engine0];
+            void disposeEngineAt(1);
+          })
+        );
+      }
+      await Promise.all(initTasks);
     }
 
     if (session.userCancelled || session.interruptedByBackground) return;
 
-    studyStatus.textContent =
-      `${engineConfig.label}で${targetLabel}を検討中（${thinkSeconds}秒）...`;
+    state.studyResult = {
+      ...state.studyResult,
+      parallel: useParallel,
+    };
+    renderStudyResult();
 
-    const result = await engine.analyze(
-      `position sfen ${targetSfen}`,
-      thinkSeconds,
-      {
-        onInfo: (info) => {
-          if (session.userCancelled || session.interruptedByBackground) return;
-          const normalizedInfo = normalizeInfoToSentePerspective(
-            info,
-            sentePerspectiveSign
-          );
-          const { pvMoves, endingLabel } = buildStudyPvMoves(
-            targetSfen,
-            info.pv,
-            MAX_STUDY_PV_PLIES
-          );
-          state.studyResult = {
-            ...state.studyResult,
-            info: normalizedInfo,
-            pvMoves: pvMoves.length > 0 ? pvMoves : state.studyResult.pvMoves,
-            endingLabel: endingLabel || state.studyResult.endingLabel,
-          };
-          scheduleStudyRender();
-        },
-      }
-    );
+    let currentSfen = targetSfen;
+    let predictedMove = null;
+    const committedMoves = [];
+    let endingLabel = "";
 
-    if (session.userCancelled || result.cancelled) {
+    const commitStep = (applied, normalizedInfo) => {
+      const entry = {
+        step: committedMoves.length + 1,
+        usi: applied.usi,
+        displayText: applied.displayText,
+        sfen: applied.sfen,
+        info: normalizedInfo || null,
+      };
+      committedMoves.push(entry);
+      currentSfen = applied.sfen;
+
       state.studyResult = {
         ...state.studyResult,
-        finished: true,
+        info: committedMoves[0]?.info || normalizedInfo || state.studyResult.info,
+        bestmove: committedMoves[0]?.usi || null,
+        pvMoves: committedMoves.slice(),
       };
-      studyStatus.textContent = "検討を停止しました。";
+
+      syncStudyBranch(state.studyResult, {
+        autoCursorToFirst: committedMoves.length === 1,
+      });
+      renderStudyResult();
+    };
+
+    while (committedMoves.length < MAX_STUDY_PV_PLIES) {
+      if (session.userCancelled || session.interruptedByBackground) break;
+
+      const stepNumber = committedMoves.length + 1;
+      const roundSfen = currentSfen;
+      const roundSign = getSenteSignForSfen(roundSfen);
+      const canSpeculate =
+        useParallel &&
+        Boolean(engine1) &&
+        committedMoves.length + 1 < MAX_STUDY_PV_PLIES;
+
+      studyStatus.textContent =
+        `${engineConfig.label}で${stepNumber}/${MAX_STUDY_PV_PLIES}手目を検討中（${perMoveSeconds}秒/手 · ${useParallel ? "2台並列" : "1台"}）...`;
+
+      let specStarted = false;
+      let specMove = null;
+      let specApplied = null;
+      let specSign = 1;
+      let specPromise = null;
+      let specFatalError = null;
+
+      const launchSpeculation = (candidateMove) => {
+        if (
+          !canSpeculate ||
+          specStarted ||
+          !engine1 ||
+          session.userCancelled ||
+          session.interruptedByBackground
+        ) {
+          return;
+        }
+        const applied = applySingleUsiMove(roundSfen, candidateMove);
+        if (!applied) return;
+
+        specStarted = true;
+        specMove = applied.usi;
+        specApplied = applied;
+        specSign = getSenteSignForSfen(applied.sfen);
+
+        specPromise = engine1
+          .analyze(`position sfen ${applied.sfen}`, perMoveSeconds)
+          .catch((error) => {
+            if (isOutOfMemoryError(error)) {
+              specFatalError = error;
+              void stopStudyEngineSafely(engine0, 0);
+              return null;
+            }
+            console.warn("先読み並列検討でエラーが発生したため1台へ切り替えます:", error);
+            useParallel = false;
+            engine1 = null;
+            session.engines = [engine0];
+            void disposeEngineAt(1);
+            return null;
+          });
+      };
+
+      if (canSpeculate && predictedMove) {
+        launchSpeculation(predictedMove);
+      }
+
+      const res0 = await engine0.analyze(
+        `position sfen ${roundSfen}`,
+        perMoveSeconds,
+        {
+          onInfo: (info) => {
+            if (session.userCancelled || session.interruptedByBackground) return;
+            const normalized = normalizeInfoToSentePerspective(info, roundSign);
+            if (committedMoves.length === 0) {
+              state.studyResult = {
+                ...state.studyResult,
+                info: normalized,
+              };
+              scheduleStudyRender();
+            }
+            if (canSpeculate && !specStarted && info.pv?.[0]) {
+              launchSpeculation(info.pv[0]);
+            }
+          },
+        }
+      );
+
+      if (specFatalError) {
+        throw specFatalError;
+      }
+
+      if (session.userCancelled || session.interruptedByBackground || res0.cancelled) {
+        if (specPromise && engine1) {
+          await stopStudyEngineSafely(engine1, 1);
+          await specPromise.catch(() => {});
+        }
+        break;
+      }
+
+      const normalizedInfo0 = res0.info
+        ? normalizeInfoToSentePerspective(res0.info, roundSign)
+        : null;
+
+      if (res0.bestmove && Object.hasOwn(SPECIAL_BEST_MOVE_LABELS, res0.bestmove)) {
+        endingLabel = SPECIAL_BEST_MOVE_LABELS[res0.bestmove];
+        if (specPromise && engine1) {
+          await stopStudyEngineSafely(engine1, 1);
+          await specPromise.catch(() => {});
+        }
+        break;
+      }
+
+      const applied0 = applySingleUsiMove(roundSfen, res0.bestmove);
+      if (!applied0) {
+        if (specPromise && engine1) {
+          await stopStudyEngineSafely(engine1, 1);
+          await specPromise.catch(() => {});
+        }
+        break;
+      }
+
+      commitStep(applied0, normalizedInfo0);
+
+      const specHit =
+        Boolean(specPromise) &&
+        specMove === applied0.usi &&
+        committedMoves.length < MAX_STUDY_PV_PLIES;
+
+      if (specHit && specApplied) {
+        studyStatus.textContent =
+          `${engineConfig.label}で${committedMoves.length + 1}/${MAX_STUDY_PV_PLIES}手目の先読み結果を受信中...`;
+        const res1 = await specPromise;
+
+        if (session.userCancelled || session.interruptedByBackground || res1?.cancelled) {
+          break;
+        }
+
+        if (res1) {
+          const normalizedInfo1 = res1.info
+            ? normalizeInfoToSentePerspective(res1.info, specSign)
+            : null;
+
+          if (res1.bestmove && Object.hasOwn(SPECIAL_BEST_MOVE_LABELS, res1.bestmove)) {
+            endingLabel = SPECIAL_BEST_MOVE_LABELS[res1.bestmove];
+            break;
+          }
+
+          const applied1 = applySingleUsiMove(specApplied.sfen, res1.bestmove);
+          if (applied1) {
+            commitStep(applied1, normalizedInfo1);
+            predictedMove = res1.info?.pv?.[1] || null;
+            continue;
+          }
+        }
+        predictedMove = res0.info?.pv?.[1] || null;
+      } else {
+        if (specPromise && engine1) {
+          await stopStudyEngineSafely(engine1, 1);
+          await specPromise.catch(() => {});
+        }
+        predictedMove = res0.info?.pv?.[1] || null;
+      }
+    }
+
+    if (session.interruptedByBackground) {
+      if (state.studyResult) {
+        state.studyResult = {
+          ...state.studyResult,
+          parallel: useParallel,
+          endingLabel: endingLabel || state.studyResult.endingLabel,
+          finished: true,
+        };
+      }
+      studyStatus.textContent =
+        "バックグラウンド移行のため検討を停止しました。必要な場合は再度「この局面を検討」を押してください。";
       return;
     }
 
-    const normalizedFinalInfo = result.info
-      ? normalizeInfoToSentePerspective(result.info, sentePerspectiveSign)
-      : state.studyResult.info;
-
-    const finalTokens =
-      result.info?.pv?.length > 0
-        ? result.info.pv
-        : result.bestmove
-          ? [result.bestmove]
-          : [];
-    const { pvMoves, endingLabel } = buildStudyPvMoves(
-      targetSfen,
-      finalTokens,
-      MAX_STUDY_PV_PLIES
-    );
+    if (session.userCancelled) {
+      if (state.studyResult) {
+        state.studyResult = {
+          ...state.studyResult,
+          parallel: useParallel,
+          endingLabel: endingLabel || state.studyResult.endingLabel,
+          finished: true,
+        };
+      }
+      studyStatus.textContent =
+        committedMoves.length > 0
+          ? `検討を停止しました（${committedMoves.length}手まで分岐1手目から反映済み）。`
+          : "検討を停止しました。";
+      return;
+    }
 
     state.studyResult = {
       ...state.studyResult,
-      info: normalizedFinalInfo,
-      bestmove: result.bestmove,
-      pvMoves: pvMoves.length > 0 ? pvMoves : state.studyResult.pvMoves,
-      endingLabel:
-        endingLabel ||
-        (result.bestmove && Object.hasOwn(SPECIAL_BEST_MOVE_LABELS, result.bestmove)
-          ? SPECIAL_BEST_MOVE_LABELS[result.bestmove]
-          : state.studyResult.endingLabel),
+      parallel: useParallel,
+      endingLabel: endingLabel || state.studyResult.endingLabel,
       finished: true,
     };
 
-    const shownPlies = state.studyResult.pvMoves.length;
+    const shownPlies = committedMoves.length;
     studyStatus.textContent =
       shownPlies > 0
-        ? `検討完了（${engineConfig.label} · ${shownPlies}手先まで表示）。手順をクリックすると${isFreeMode() ? "盤面に反映できます。" : "一時分岐で盤面確認できます。"}`
-        : `検討完了（${engineConfig.label}）。`;
+        ? `検討完了（${engineConfig.label} · ${perMoveSeconds}秒/手 · ${useParallel ? "2台並列" : "1台"} · ${shownPlies}手先まで分岐1手目から反映済み）。`
+        : endingLabel
+          ? `検討完了（${endingLabel}）。`
+          : `検討完了（${engineConfig.label}）。`;
   } catch (error) {
     if (session.interruptedByBackground) {
       studyStatus.textContent =
@@ -3380,6 +3715,8 @@ async function startStudy() {
     state.studyRunning = false;
     updateControlStates();
     renderBoard();
+    renderBranchBar();
+    renderFreeBar();
     renderStudyResult();
   }
 }
@@ -3392,19 +3729,13 @@ async function stopStudy() {
   stopStudyButton.disabled = true;
   studyStatus.textContent = "検討を停止しています。";
 
-  try {
-    const engine = activeStudySession.engine;
-    if (engine) {
-      if (engine.phase === "thinking") {
-        await engine.stop();
-      } else {
-        await disposeEngineAt(0);
-      }
-    }
-  } catch (error) {
-    console.error("検討停止エラー:", error);
-    disposeEngineAt(0);
-  }
+  const engines = Array.isArray(activeStudySession.engines)
+    ? activeStudySession.engines.slice()
+    : [];
+
+  await Promise.allSettled(
+    engines.map((engine, index) => stopStudyEngineSafely(engine, index))
+  );
 }
 
 studyButton.addEventListener("click", startStudy);
